@@ -11,6 +11,38 @@ const INK: Color = Color::from_rgb(0.11, 0.14, 0.20);
 const MUTED: Color = Color::from_rgb(0.48, 0.52, 0.59);
 const ACCENT: Color = Color::from_rgb(0.34, 0.31, 0.94);
 const SIDEBAR: Color = Color::from_rgb(0.08, 0.09, 0.15);
+const MAX_HISTORY_MESSAGES: usize = 12;
+const MAX_REPLY_TOKENS: u32 = 700;
+const SYSTEM_PROMPT: &str = "Sen Yoldaş'sın: Türkçe konuşan, nazik, net ve yardımsever bir yapay zekâ asistanısın. Yanıtları kısa ama faydalı tut; gerekirse maddeler kullan. Bilmediğinde uydurma, dürüstçe söyle.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Provider {
+    Pollinations,
+    Gemini,
+}
+
+#[derive(Debug, Clone)]
+struct ModelOption {
+    id: &'static str,
+    label: &'static str,
+    provider: Provider,
+    note: &'static str,
+}
+
+const MODELS: &[ModelOption] = &[
+    ModelOption { id: "openai-fast", label: "OpenAI Fast (ücretsiz)", provider: Provider::Pollinations, note: "Hızlı, anahtarsız" },
+    ModelOption { id: "openai", label: "OpenAI (ücretsiz)", provider: Provider::Pollinations, note: "Dengeli, anahtarsız" },
+    ModelOption { id: "openai-large", label: "OpenAI Large (ücretsiz)", provider: Provider::Pollinations, note: "Daha güçlü, anahtarsız" },
+    ModelOption { id: "mistral", label: "Mistral (ücretsiz)", provider: Provider::Pollinations, note: "Hafif, anahtarsız" },
+    ModelOption { id: "qwen-coder", label: "Qwen Coder (ücretsiz)", provider: Provider::Pollinations, note: "Kod için, anahtarsız" },
+    ModelOption { id: "gemma", label: "Gemma (ücretsiz)", provider: Provider::Pollinations, note: "Hafif, anahtarsız" },
+    ModelOption { id: "llama", label: "Llama (ücretsiz)", provider: Provider::Pollinations, note: "Genel amaçlı, anahtarsız" },
+    ModelOption { id: "deepseek", label: "DeepSeek (ücretsiz)", provider: Provider::Pollinations, note: "Düşünme/sohbet, anahtarsız" },
+    ModelOption { id: "grok", label: "Grok (ücretsiz)", provider: Provider::Pollinations, note: "Genel amaçlı, anahtarsız" },
+    ModelOption { id: "phi", label: "Phi (ücretsiz)", provider: Provider::Pollinations, note: "Küçük ve hızlı, anahtarsız" },
+    ModelOption { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash Lite (API anahtarı)", provider: Provider::Gemini, note: "Google Gemini, anahtar gerekir" },
+    ModelOption { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash (API anahtarı)", provider: Provider::Gemini, note: "Google Gemini, anahtar gerekir" },
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChatLine {
@@ -43,7 +75,6 @@ enum Message {
     ReplyReceived(u64, Result<String, String>),
 }
 
-#[derive(Default)]
 struct App {
     conversations: Vec<Conversation>,
     active_conversation: Option<u64>,
@@ -55,12 +86,24 @@ struct App {
     status: Option<String>,
 }
 
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            conversations: Vec::new(),
+            active_conversation: None,
+            input: String::new(),
+            api_key: String::new(),
+            model: "openai-fast".to_owned(),
+            settings_open: false,
+            sending: None,
+            status: None,
+        }
+    }
+}
+
 impl App {
     fn load() -> Self {
-        let mut app = Self {
-            model: "gemini-2.5-flash-lite".to_owned(),
-            ..Self::default()
-        };
+        let mut app = Self::default();
 
         match read_history() {
             Ok(conversations) => {
@@ -71,6 +114,28 @@ impl App {
         }
         app
     }
+
+    fn selected_provider(&self) -> Provider {
+        provider_for_model(&self.model)
+    }
+}
+
+fn provider_for_model(model: &str) -> Provider {
+    let m = model.trim().to_lowercase();
+    if m.starts_with("gemini-") {
+        Provider::Gemini
+    } else {
+        Provider::Pollinations
+    }
+}
+
+fn model_label(model: &str) -> String {
+    let trimmed = model.trim();
+    MODELS
+        .iter()
+        .find(|m| m.id == trimmed)
+        .map(|m| m.label.to_owned())
+        .unwrap_or_else(|| trimmed.to_owned())
 }
 
 fn main() -> iced::Result {
@@ -116,26 +181,36 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 && app
                     .status
                     .as_deref()
-                    .is_some_and(|status| status.starts_with("Sohbet etmek için"))
+                    .is_some_and(|status| status.contains("API anahtarı"))
             {
                 app.status = None;
             }
         }
-        Message::ModelChanged(value) => app.model = value,
+        Message::ModelChanged(value) => {
+            app.model = value;
+            if provider_for_model(&app.model) == Provider::Pollinations {
+                // no key needed
+                if app.status.as_deref().is_some_and(|s| s.contains("API anahtarı")) {
+                    app.status = None;
+                }
+            }
+        }
         Message::UsePrompt(value) => app.input = value,
         Message::Send => {
             let prompt = app.input.trim().to_owned();
             if prompt.is_empty() || app.sending.is_some() {
                 return Task::none();
             }
-            if app.model.trim().is_empty() {
+            let model = app.model.trim().to_owned();
+            if model.is_empty() {
                 app.settings_open = true;
                 app.status = Some("Model alanı boş bırakılamaz.".into());
                 return Task::none();
             }
-            if app.api_key.trim().is_empty() {
+            let provider = provider_for_model(&model);
+            if provider == Provider::Gemini && app.api_key.trim().is_empty() {
                 app.settings_open = true;
-                app.status = Some("Sohbet etmek için önce Gemini API anahtarınızı ekleyin.".into());
+                app.status = Some("Gemini modelleri için Ayarlar'dan bir API anahtarı girin. Anahtarsız kullanım için ücretsiz Pollinations modellerinden birini seçin.".into());
                 return Task::none();
             }
 
@@ -182,9 +257,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
 
             let key = app.api_key.clone();
-            let model = app.model.trim().to_owned();
             return Task::perform(
-                async move { (active_id, ask_gemini(&key, &model, &history).await) },
+                async move { (active_id, ask_model(provider, &key, &model, &history).await) },
                 |(id, result)| Message::ReplyReceived(id, result),
             );
         }
@@ -389,6 +463,11 @@ fn sidebar_button<'a>(
 }
 
 fn chat_view(app: &App) -> Element<'_, Message> {
+    let provider = app.selected_provider();
+    let badge_text = match provider {
+        Provider::Pollinations => format!("{} · Ücretsiz", model_label(&app.model)),
+        Provider::Gemini => format!("{} · Gemini", model_label(&app.model)),
+    };
     let header = row![
         column![
             text("Sohbet").size(17).color(INK),
@@ -408,7 +487,7 @@ fn chat_view(app: &App) -> Element<'_, Message> {
                         border: Border::default().rounded(10),
                         ..Default::default()
                     }),
-                text("Gemini · Ücretsiz")
+                text(badge_text)
                     .size(11)
                     .color(Color::from_rgb(0.22, 0.44, 0.36)),
             ]
@@ -526,7 +605,7 @@ fn chat_view(app: &App) -> Element<'_, Message> {
         .spacing(10)
         .align_y(Alignment::Center),
         row![
-            text("Gemini ücretsiz kullanım kotası uygulanır")
+            text("Ücretsiz modeller · düşük kullanım limiti")
                 .size(10)
                 .color(MUTED),
             iced::widget::Space::new().width(Length::Fill),
@@ -584,21 +663,10 @@ fn chat_view(app: &App) -> Element<'_, Message> {
 
 fn welcome_view() -> Element<'static, Message> {
     let prompts = [
-        (
-            "sparkles",
-            "Fikir üret",
-            "Yeni projem için yaratıcı fikirler bul",
-        ),
-        (
-            "book",
-            "Bir konuyu öğren",
-            "Kuantum bilgisayarı basitçe açıkla",
-        ),
-        (
-            "code",
-            "Birlikte kodla",
-            "Rust ile küçük bir araç tasarlayalım",
-        ),
+        ("sparkles", "Fikir üret", "Yeni projem için yaratıcı fikirler bul"),
+        ("book", "Bir konuyu öğren", "Kuantum bilgisayarı basitçe açıkla"),
+        ("code", "Birlikte kodla", "Rust ile küçük bir araç tasarlayalım"),
+        ("shield", "Hızlı özet", "Bu metni kısa ve net özetle: ..."),
     ];
 
     let mut cards = row![].spacing(12).width(Length::Fill);
@@ -634,10 +702,7 @@ fn welcome_view() -> Element<'static, Message> {
             icon("sparkles", ACCENT, 34.0),
             text("Merhaba, ben Yoldaş").size(30).color(INK),
             text("Bugün aklında ne var?").size(15).color(MUTED),
-            container(cards).padding(iced::Padding {
-                top: 24.0,
-                ..Default::default()
-            }),
+            container(cards).padding(iced::Padding { top: 24.0, ..Default::default() }),
         ]
         .spacing(12)
         .align_x(Alignment::Center),
@@ -649,15 +714,54 @@ fn welcome_view() -> Element<'static, Message> {
 }
 
 fn settings_view(app: &App) -> Element<'_, Message> {
-    let key_input = text_input("Gemini API anahtarını gir", &app.api_key)
+    let key_input = text_input("Gemini API anahtarı (yalnızca Gemini modelleri için)", &app.api_key)
         .secure(true)
         .size(14)
         .padding(13)
         .on_input(Message::KeyChanged);
-    let model_input = text_input("gemini-2.5-flash-lite", &app.model)
+    let model_input = text_input("Model adı (örn. openai-fast)", &app.model)
         .size(14)
         .padding(13)
         .on_input(Message::ModelChanged);
+
+    let mut model_cards = column![].spacing(8);
+    for m in MODELS {
+        let active = app.model.trim() == m.id;
+        let (bg, fg, sub) = if active {
+            (Color::from_rgb(0.90, 0.92, 1.0), ACCENT, ACCENT)
+        } else {
+            (Color::WHITE, INK, MUTED)
+        };
+        model_cards = model_cards.push(
+            button(
+                row![
+                    column![
+                        text(m.label).size(12).color(fg),
+                        text(m.note).size(10).color(sub),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    text(if active { "Seçili" } else { "Seç" }).size(11).color(if active { ACCENT } else { MUTED }),
+                ]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: Border { color: if active { ACCENT } else { Color::from_rgb(0.90, 0.90, 0.93) }, width: 1.0, radius: 10.0.into() },
+                ..Default::default()
+            })
+            .on_press(Message::ModelChanged(m.id.to_owned())),
+        );
+    }
+
+    let provider_note = match app.selected_provider() {
+        Provider::Pollinations => "Seçili model ücretsiz Pollinations üzerinden çalışır. API anahtarı gerekmez.",
+        Provider::Gemini => "Seçili model Gemini içindir. Çalışması için geçerli bir Gemini API anahtarı gerekir.",
+    };
 
     container(
         column![
@@ -667,32 +771,19 @@ fn settings_view(app: &App) -> Element<'_, Message> {
                     .align_y(Alignment::Center)
             )
             .padding([8, 0])
-            .style(|_, _| button::Style {
-                background: None,
-                text_color: ACCENT,
-                ..Default::default()
-            })
+            .style(|_, _| button::Style { background: None, text_color: ACCENT, ..Default::default() })
             .on_press(Message::CloseSettings),
             container(iced::widget::Space::new().height(18)),
             icon("sliders", ACCENT, 28.0),
             text("Ayarlar").size(26).color(INK),
             text("Yoldaş’ı kendi kullanımına göre düzenle.").size(13).color(MUTED),
-            container(iced::widget::Space::new().height(18)),
-            text("Gemini API anahtarı").size(12).color(INK),
-            key_input,
-            text("Anahtar yalnızca bu uygulama açıkken bellekte tutulur; dosyaya veya depoya kaydedilmez.")
-                .size(11)
-                .color(MUTED),
-            container(iced::widget::Space::new().height(12)),
-            text("Model").size(12).color(INK),
-            model_input,
             container(iced::widget::Space::new().height(12)),
             container(
                 column![
-                    row![icon("shield", Color::from_rgb(0.18, 0.55, 0.40), 17.0), text("Ücretsiz kullanım").size(12).color(INK)]
+                    row![icon("shield", Color::from_rgb(0.18, 0.55, 0.40), 17.0), text("Ücretsiz ve anahtarsız").size(12).color(INK)]
                         .spacing(9)
                         .align_y(Alignment::Center),
-                    text("Google AI Studio’dan ücretsiz API anahtarı alabilirsin. Ücretsiz kota ve model erişimi Google tarafından belirlenir.")
+                    text("Varsayılan olarak ücretsiz Pollinations modelleri kullanılır. Anahtar girmeden sohbet edebilirsin. İstersen Gemini anahtarı ekleyip Gemini modellerine geçebilirsin.")
                         .size(11)
                         .color(MUTED),
                 ]
@@ -704,15 +795,30 @@ fn settings_view(app: &App) -> Element<'_, Message> {
                 border: Border::default().rounded(12),
                 ..Default::default()
             }),
+            container(iced::widget::Space::new().height(10)),
+            text("Model seç").size(12).color(INK),
+            scrollable(model_cards).height(Length::Fixed(260.0)),
+            text("Özel model adı (elle yazabilirsin)").size(12).color(INK),
+            model_input,
+            text(provider_note).size(11).color(MUTED),
+            container(iced::widget::Space::new().height(8)),
+            text("Gemini API anahtarı (isteğe bağlı)").size(12).color(INK),
+            key_input,
+            text("Anahtar yalnızca bu uygulama açıkken bellekte tutulur; dosyaya kaydedilmez.")
+                .size(11)
+                .color(MUTED),
+            text(format!("Düşük kullanım: son {} mesaj gönderilir, yanıt limiti {} token.", MAX_HISTORY_MESSAGES, MAX_REPLY_TOKENS))
+                .size(11)
+                .color(MUTED),
         ]
-        .spacing(12)
+        .spacing(10)
         .width(Length::Fill)
-        .max_width(620),
+        .max_width(700),
     )
-    .padding([36, 48])
+    .padding([28, 42])
     .width(Length::Fill)
     .height(Length::Fill)
-    .center(Length::Fill)
+    .style(|_| container::Style { background: Some(Background::Color(Color::from_rgb(0.995, 0.995, 0.999))), ..Default::default() })
     .into()
 }
 
@@ -781,16 +887,74 @@ fn save_history(conversations: &[Conversation]) -> Result<(), String> {
     fs::write(path, data).map_err(|error| format!("Sohbet geçmişi kaydedilemedi: {error}"))
 }
 
+fn trimmed_history(history: &[ChatLine]) -> Vec<ChatLine> {
+    let start = history.len().saturating_sub(MAX_HISTORY_MESSAGES);
+    history[start..].to_vec()
+}
+
+async fn ask_model(provider: Provider, api_key: &str, model: &str, history: &[ChatLine]) -> Result<String, String> {
+    let history = trimmed_history(history);
+    match provider {
+        Provider::Pollinations => ask_pollinations(model, &history).await,
+        Provider::Gemini => ask_gemini(api_key, model, &history).await,
+    }
+}
+
+async fn ask_pollinations(model: &str, history: &[ChatLine]) -> Result<String, String> {
+    let mut messages: Vec<serde_json::Value> = Vec::with_capacity(history.len() + 1);
+    messages.push(serde_json::json!({ "role": "system", "content": SYSTEM_PROMPT }));
+    for line in history {
+        let role = if line.role == "user" { "user" } else { "assistant" };
+        messages.push(serde_json::json!({ "role": role, "content": line.text }));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|error| format!("İstemci başlatılamadı: {error}"))?;
+    let response = client
+        .post("https://text.pollinations.ai/openai/chat/completions")
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": MAX_REPLY_TOKENS,
+            "temperature": 0.7
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("Ücretsiz modele bağlanılamadı: {error}"))?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("Model yanıtı okunamadı: {error}"))?;
+    parse_openai_style_reply(status, body)
+}
+
+fn parse_openai_style_reply(status: reqwest::StatusCode, body: serde_json::Value) -> Result<String, String> {
+    if !status.is_success() {
+        let message = body
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| body.get("message").and_then(serde_json::Value::as_str))
+            .unwrap_or("Bilinmeyen servis hatası");
+        return Err(format!("Model isteği başarısız ({status}): {message}"));
+    }
+    body.pointer("/choices/0/message/content")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Model yanıtında metin bulunamadı. Lütfen tekrar deneyin veya başka bir model seçin.".to_owned())
+}
+
 async fn ask_gemini(api_key: &str, model: &str, history: &[ChatLine]) -> Result<String, String> {
-    let contents: Vec<_> = history
-        .iter()
-        .map(|line| {
-            serde_json::json!({
-                "role": line.role,
-                "parts": [{"text": line.text}]
-            })
-        })
-        .collect();
+    let mut contents: Vec<serde_json::Value> = Vec::new();
+    for line in history {
+        contents.push(serde_json::json!({
+            "role": line.role,
+            "parts": [{"text": line.text}]
+        }));
+    }
     let endpoint =
         format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
     let client = reqwest::Client::builder()
@@ -800,7 +964,11 @@ async fn ask_gemini(api_key: &str, model: &str, history: &[ChatLine]) -> Result<
     let response = client
         .post(endpoint)
         .header("x-goog-api-key", api_key)
-        .json(&serde_json::json!({ "contents": contents }))
+        .json(&serde_json::json!({
+            "system_instruction": { "parts": [{ "text": SYSTEM_PROMPT }] },
+            "contents": contents,
+            "generationConfig": { "maxOutputTokens": MAX_REPLY_TOKENS, "temperature": 0.7 }
+        }))
         .send()
         .await
         .map_err(|error| format!("Gemini’ye bağlanılamadı: {error}"))?;
@@ -825,7 +993,8 @@ fn parse_gemini_reply(
     }
     body.pointer("/candidates/0/content/parts/0/text")
         .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             "Gemini yanıtında metin bulunamadı. Güvenlik filtresi veya model yanıtı kontrol edilmeli."
                 .to_owned()
@@ -834,7 +1003,7 @@ fn parse_gemini_reply(
 
 #[cfg(test)]
 mod tests {
-    use super::{App, Message, parse_gemini_reply, update};
+    use super::{App, ChatLine, MAX_HISTORY_MESSAGES, Message, parse_gemini_reply, parse_openai_style_reply, provider_for_model, trimmed_history, update, Provider};
 
     #[test]
     fn parses_gemini_text_response() {
@@ -889,5 +1058,61 @@ mod tests {
         assert!(app.settings_open);
         assert_eq!(app.status.as_deref(), Some("Model alanı boş bırakılamaz."));
         assert!(app.sending.is_none());
+    }
+
+    #[test]
+    fn pollinations_model_does_not_require_api_key() {
+        let mut app = App {
+            input: "Merhaba".into(),
+            model: "openai-fast".into(),
+            api_key: String::new(),
+            ..App::default()
+        };
+
+        let _ = update(&mut app, Message::Send);
+
+        assert!(app.sending.is_some());
+        assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn gemini_model_requires_api_key() {
+        let mut app = App {
+            input: "Merhaba".into(),
+            model: "gemini-2.5-flash-lite".into(),
+            api_key: String::new(),
+            ..App::default()
+        };
+
+        let _ = update(&mut app, Message::Send);
+
+        assert!(app.settings_open);
+        assert!(app.sending.is_none());
+        assert!(app.status.as_deref().unwrap_or("").contains("API anahtarı"));
+    }
+
+    #[test]
+    fn parses_openai_style_reply() {
+        let response = serde_json::json!({
+            "choices": [{"message": {"content": "Selam"}}]
+        });
+        assert_eq!(parse_openai_style_reply(reqwest::StatusCode::OK, response).unwrap(), "Selam");
+    }
+
+    #[test]
+    fn trims_history_to_limit() {
+        let mut history = Vec::new();
+        for i in 0..(MAX_HISTORY_MESSAGES + 5) {
+            history.push(ChatLine { role: "user".into(), text: format!("m{i}"), time: String::new() });
+        }
+        let trimmed = trimmed_history(&history);
+        assert_eq!(trimmed.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(trimmed.first().unwrap().text, "m5");
+    }
+
+    #[test]
+    fn provider_detection() {
+        assert_eq!(provider_for_model("openai-fast"), Provider::Pollinations);
+        assert_eq!(provider_for_model("gemini-2.5-flash-lite"), Provider::Gemini);
     }
 }
